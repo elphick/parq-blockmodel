@@ -5,16 +5,68 @@ Block Models
 -------------------------------------------------
 
 For models in the same SRS, ``world_id`` can be used as a stable join key across
-multiple block models, provided there is no centroid overlap.
+multiple block models with compatible encoding metadata. Matching centroids
+then share a key.
 
 For cross-model uniqueness, keep these constraints aligned:
 
 * same SRS,
 * same ``world_id_encoding`` contract (frame, axis order, scale, and bit layout),
-* no overlapping block centroids.
+* sufficient encoding precision to distinguish different block centroids.
 
-When these are true, ``world_id`` is unique across all participating models and can
-be decoded back to centroid coordinates.
+When these are true, ``world_id`` identifies a spatial location across all
+participating models. Decoding returns coordinates at the encoding's
+quantization precision.
+
+Spatial merge across block models
+---------------------------------
+
+Use :meth:`parq_blockmodel.blockmodel.ParquetBlockModel.merge` to attach
+persisted attributes from another model:
+
+.. code-block:: python
+
+    from pathlib import Path
+    from parq_blockmodel import ParquetBlockModel
+
+    merged = ParquetBlockModel.merge(
+        left=grades,
+        right=domains,
+        output_path=Path("grades_with_domains.pbm"),
+        how="outer",
+    )
+
+``how="left"`` (the default) retains the left model's occupied cells and
+geometry. ``how="outer"`` retains the union of occupied cells, with geometry
+bounding their centroids. Gaps remain unoccupied, and attributes missing from
+either input are null. Both modes regenerate ``block_id``, ``world_id``,
+``i, j, k`` and ``x, y, z`` for every output row from the output geometry.
+In particular, expanding the grid can change IDs of left-side blocks too.
+
+Inputs must have matching CRS, block sizes and axis orientations, with origins
+and corners aligned to the same world-space lattice. Rotated grids and sparse
+models are supported. Encoding offsets, scales and bit allocations must agree;
+duplicate keys and keys mapping to different centroids are rejected. Missing
+``world_id`` columns are computed in memory without modifying either input.
+
+Duplicate attribute names raise ``ValueError`` before data is read; rename
+them before merging. Structural columns are handled automatically and are not
+treated as duplicate attributes. The destination must be a new ``.pbm`` path;
+inputs and existing destinations are never overwritten.
+
+Without ``schema=``, input column definitions are copied into a merged schema,
+retaining the left definition for shared structural or schema-only names.
+Nullability is relaxed only for columns containing null output values. The
+merged schema permits extra columns so partial input schemas do not discard
+attributes; sparse boolean columns use pandas' nullable ``boolean`` dtype.
+A supplied schema (object or YAML path) takes precedence and is
+validated as supplied, including its nullability, coercion and filtering rules.
+Schema errors abort the operation without publishing a destination file.
+
+This is an in-memory operation, not a streaming join. It is unrelated to
+``write(merge=True)``, which appends columns on the same geometry.
+An outer merge of two empty models raises ``ValueError`` because there are no
+centroids from which to determine output bounds.
 
 Decode from ``pandas.DataFrame`` only
 -------------------------------------
