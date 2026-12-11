@@ -56,9 +56,12 @@ inputs and existing destinations are never overwritten.
 
 Without ``schema=``, input column definitions are copied into a merged schema,
 retaining the left definition for shared structural or schema-only names.
-Nullability is relaxed only for columns containing null output values. The
-merged schema permits extra columns so partial input schemas do not discard
-attributes; sparse boolean columns use pandas' nullable ``boolean`` dtype.
+Right-side attributes are marked nullable for a left join, and attributes from
+both sides are marked nullable for an outer join, even when the current output
+contains no nulls. Other columns are not automatically relaxed. The merged
+schema permits extra columns so partial input schemas do not discard attributes;
+nullable integer and boolean columns use compatible pandas nullable dtypes when
+needed for missing values.
 A supplied schema (object or YAML path) takes precedence and is
 validated as supplied, including its nullability, coercion and filtering rules.
 Schema errors abort the operation without publishing a destination file.
