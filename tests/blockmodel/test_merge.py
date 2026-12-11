@@ -149,6 +149,160 @@ def test_automatic_schema_nullability(tmp_path):
     assert not right_schema.columns["right"].nullable
 
 
+@pytest.mark.parametrize(
+    "how,empty_side,expected_nullable",
+    [
+        ("left", None, {"left": False, "right": True}),
+        ("left", "left", {"left": False, "right": True}),
+        ("outer", None, {"left": True, "right": True}),
+        ("outer", "right", {"left": True, "right": True}),
+        ("outer", "left", {"left": True, "right": True}),
+    ],
+)
+def test_join_side_schema_nullability_is_unconditional(
+    tmp_path, how, empty_side, expected_nullable
+):
+    left_schema = DataFrameSchema({"left": Column(float, nullable=False)})
+    right_schema = DataFrameSchema({"right": Column(float, nullable=False)})
+    left = make_model(
+        tmp_path,
+        "left",
+        schema=left_schema,
+        rows=[] if empty_side == "left" else None,
+    )
+    right = make_model(
+        tmp_path,
+        "right",
+        corner=(10, 10, 10) if empty_side is None else (11, 11, 11),
+        schema=right_schema,
+        rows=[] if empty_side == "right" else None,
+    )
+    input_bytes = [model.blockmodel_path.read_bytes() for model in (left, right)]
+
+    out = ParquetBlockModel.merge(left, right, tmp_path / "out.pbm", how=how)
+    reopened = ParquetBlockModel(out.blockmodel_path)
+
+    assert {
+        name: reopened.schema.columns[name].nullable for name in ("left", "right")
+    } == expected_nullable
+    reopened.schema.validate(pq.read_table(out.blockmodel_path).to_pandas(), lazy=True)
+    assert [
+        model.blockmodel_path.read_bytes() for model in (left, right)
+    ] == input_bytes
+    assert not left.schema.columns["left"].nullable
+    assert not right.schema.columns["right"].nullable
+
+
+def test_persisted_attribute_provenance_beats_left_schema_only_column(tmp_path):
+    left_schema = DataFrameSchema(
+        {
+            "left": Column(float, nullable=False),
+            "right": Column(
+                float,
+                nullable=False,
+                required=False,
+                metadata={"source": "left-schema"},
+            ),
+            "unused": Column(float, nullable=False, required=False),
+        }
+    )
+    right_schema = DataFrameSchema(
+        {"right": Column(float, nullable=False, metadata={"source": "right-schema"})}
+    )
+    left = make_model(tmp_path, "left", schema=left_schema)
+    right = make_model(tmp_path, "right", corner=(10, 10, 10), schema=right_schema)
+    source_schema_yaml = [
+        ParquetBlockModel._dump_schema_yaml(model.schema) for model in (left, right)
+    ]
+    source_bytes = [model.blockmodel_path.read_bytes() for model in (left, right)]
+
+    out = ParquetBlockModel.merge(left, right, tmp_path / "out.pbm", how="left")
+    reopened = ParquetBlockModel(out.blockmodel_path)
+    right_column = reopened.schema.columns["right"]
+
+    assert right_column.nullable
+    assert right_column.metadata == {"source": "left-schema"}
+    assert not reopened.schema.columns["unused"].nullable
+    reopened.schema.validate(pq.read_table(out.blockmodel_path).to_pandas(), lazy=True)
+    assert [
+        ParquetBlockModel._dump_schema_yaml(model.schema) for model in (left, right)
+    ] == source_schema_yaml
+    assert [
+        model.blockmodel_path.read_bytes() for model in (left, right)
+    ] == source_bytes
+
+
+@pytest.mark.parametrize("dtype", [pd.Int32Dtype(), np.dtype("int32")])
+def test_left_join_coerces_right_int32_from_left_embedded_schema(tmp_path, dtype):
+    left_schema = DataFrameSchema(
+        {
+            "left": Column(float, nullable=False),
+            "right": Column(dtype, nullable=False, required=False, coerce=True),
+        }
+    )
+    right_schema = DataFrameSchema({"right": Column(dtype, nullable=False, coerce=True)})
+    left = make_model(tmp_path, "left", schema=left_schema)
+    right = make_model(tmp_path, "right", corner=(11, 11, 11), schema=right_schema)
+    before = [model.blockmodel_path.read_bytes() for model in (left, right)]
+
+    out = ParquetBlockModel.merge(left, right, tmp_path / "out.pbm", how="left")
+    reopened = ParquetBlockModel(out.blockmodel_path)
+    frame = pq.read_table(out.blockmodel_path).to_pandas()
+
+    assert frame["right"].isna().sum() == 19
+    assert pq.read_schema(out.blockmodel_path).field("right").type == pa.int32()
+    assert reopened.schema.columns["right"].nullable
+    assert reopened.schema.columns["right"].coerce
+    reopened.schema.validate(frame, lazy=True)
+    assert not left.schema.columns["right"].nullable
+    assert [model.blockmodel_path.read_bytes() for model in (left, right)] == before
+
+
+def test_merge_preserves_receiving_class(tmp_path):
+    class DerivedBlockModel(ParquetBlockModel):
+        pass
+
+    left = make_model(tmp_path, "left")
+    right = make_model(tmp_path, "right")
+    out = DerivedBlockModel.merge(left, right, tmp_path / "out.pbm")
+    assert isinstance(out, DerivedBlockModel)
+    assert_canonical(out)
+
+
+def test_outer_join_preserves_nullable_int32_with_embedded_coercing_schema(tmp_path):
+    left_schema = DataFrameSchema(
+        {"left": Column(pd.Int32Dtype(), nullable=False, coerce=True)},
+        coerce=True,
+    )
+    right_schema = DataFrameSchema(
+        {"right": Column(pd.Int32Dtype(), nullable=False, coerce=True)},
+        coerce=True,
+    )
+    left = make_model(tmp_path, "left", schema=left_schema)
+    right = make_model(tmp_path, "right", corner=(13, 13, 13), schema=right_schema)
+    assert pq.read_schema(left.blockmodel_path).field("left").type == pa.int32()
+    assert pq.read_schema(right.blockmodel_path).field("right").type == pa.int32()
+    source_bytes = [model.blockmodel_path.read_bytes() for model in (left, right)]
+
+    out = ParquetBlockModel.merge(left, right, tmp_path / "out.pbm", how="outer")
+    reopened = ParquetBlockModel(out.blockmodel_path)
+    frame = pq.read_table(out.blockmodel_path).to_pandas()
+
+    assert pq.read_schema(out.blockmodel_path).field("left").type == pa.int32()
+    assert pq.read_schema(out.blockmodel_path).field("right").type == pa.int32()
+    assert frame["left"].isna().sum() == 27
+    assert frame["right"].isna().sum() == 27
+    assert reopened.schema.columns["left"].nullable
+    assert reopened.schema.columns["right"].nullable
+    assert reopened.schema.columns["left"].coerce
+    assert reopened.schema.columns["right"].coerce
+    assert reopened.schema.coerce
+    reopened.schema.validate(frame, lazy=True)
+    assert [
+        model.blockmodel_path.read_bytes() for model in (left, right)
+    ] == source_bytes
+
+
 @pytest.mark.parametrize("dtype,values", [
     (np.dtype("int32"), [1, 2, 3]),
     (np.dtype("int64"), [1, 2, 3]),
@@ -168,6 +322,27 @@ def test_nullable_integer_and_boolean_attributes(tmp_path, dtype, values):
     assert frame["right"].isna().sum() == 1
     assert out.read(index=None)["right"].isna().sum() == 1
     assert out.schema.columns["right"].nullable
+
+
+@pytest.mark.parametrize("dtype,values", [
+    (np.dtype("int32"), [1, 2, 3]),
+    (np.dtype("uint32"), [1, 2, 3]),
+    (np.dtype("bool"), [True, False, True]),
+])
+def test_nullable_numpy_dtype_with_schema_coercion(tmp_path, dtype, values):
+    left = make_model(tmp_path, "left", shape=(3, 1, 1))
+    right = make_model(tmp_path, "right", shape=(3, 1, 1), corner=(11, 10, 10))
+    frame = pq.read_table(right.blockmodel_path).to_pandas()
+    frame["right"] = pd.Series(values, dtype=dtype)
+    right.write(frame)
+    right.schema = DataFrameSchema({"right": Column(dtype, nullable=False, coerce=True)})
+
+    out = ParquetBlockModel.merge(left, right, tmp_path / "out.pbm", how="left")
+    frame = assert_canonical(out)
+    assert frame["right"].isna().sum() == 1
+    assert out.schema.columns["right"].nullable
+    assert out.schema.columns["right"].coerce
+    out.schema.validate(frame, lazy=True)
 
 
 def test_one_schema_and_partial_strict_filter_preserve_all_attributes(tmp_path):
@@ -203,6 +378,68 @@ def test_explicit_schema_is_validated_atomically(tmp_path):
     out = ParquetBlockModel.merge(left, right, path, schema=schema)
     assert_canonical(out)
     assert set(out.schema.columns) == {"right"}
+
+
+@pytest.mark.parametrize("schema_as_yaml", [False, True])
+def test_explicit_schema_nullability_is_unchanged_and_failure_is_atomic(
+    tmp_path, schema_as_yaml
+):
+    left = make_model(tmp_path, "left")
+    right = make_model(tmp_path, "right", corner=(13, 13, 13))
+    schema = DataFrameSchema({"right": Column(float, nullable=False)})
+    schema_yaml = ParquetBlockModel._dump_schema_yaml(schema)
+    schema_path = tmp_path / "explicit-schema.yaml"
+    schema_path.write_text(schema_yaml, encoding="utf-8")
+    source_bytes = [model.blockmodel_path.read_bytes() for model in (left, right)]
+    output_path = tmp_path / "out.pbm"
+
+    with pytest.raises(SchemaErrors):
+        ParquetBlockModel.merge(
+            left,
+            right,
+            output_path,
+            schema=schema_path if schema_as_yaml else schema,
+        )
+
+    assert not output_path.exists()
+    assert not list(tmp_path.glob(".pbm-merge-*"))
+    assert not schema.columns["right"].nullable
+    assert ParquetBlockModel._dump_schema_yaml(schema) == schema_yaml
+    assert schema_path.read_text(encoding="utf-8") == schema_yaml
+    assert [
+        model.blockmodel_path.read_bytes() for model in (left, right)
+    ] == source_bytes
+
+
+def test_non_join_side_nulls_fail_without_relaxing_inherited_schema(tmp_path):
+    schema = DataFrameSchema(
+        {"left": Column(float, nullable=False)},
+    )
+    left = make_model(tmp_path, "left", schema=schema)
+    table = pq.read_table(left.blockmodel_path)
+    values = table["left"].to_pylist()
+    values[0] = None
+    table = table.set_column(
+        table.schema.get_field_index("left"),
+        "left",
+        pa.array(values, type=pa.float64()),
+    )
+    pq.write_table(table, left.blockmodel_path)
+    left = ParquetBlockModel(left.blockmodel_path)
+    right = make_model(
+        tmp_path,
+        "right",
+        corner=(11, 11, 11),
+        schema=DataFrameSchema({"right": Column(float, nullable=False)}),
+    )
+    output_path = tmp_path / "out.pbm"
+
+    with pytest.raises(SchemaErrors):
+        ParquetBlockModel.merge(left, right, output_path, how="left")
+
+    assert not output_path.exists()
+    assert not list(tmp_path.glob(".pbm-merge-*"))
+    assert not left.schema.columns["left"].nullable
 
 
 def test_schema_checks_are_not_silently_discarded(tmp_path):
