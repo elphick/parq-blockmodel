@@ -29,12 +29,14 @@ persisted attributes from another model:
     from pathlib import Path
     from parq_blockmodel import ParquetBlockModel
 
-    merged = ParquetBlockModel.merge(
-        left=grades,
-        right=domains,
+    merged = grades.merge(
+        other=domains,
         output_path=Path("grades_with_domains.pbm"),
         how="outer",
     )
+
+The equivalent class-style call is
+``ParquetBlockModel.merge(grades, domains, Path("grades_with_domains.pbm"), how="outer")``.
 
 ``how="left"`` (the default) retains the left model's occupied cells and
 geometry. ``how="outer"`` retains the union of occupied cells, with geometry
@@ -70,6 +72,38 @@ This is an in-memory operation, not a streaming join. It is unrelated to
 ``write(merge=True)``, which appends columns on the same geometry.
 An outer merge of two empty models raises ``ValueError`` because there are no
 centroids from which to determine output bounds.
+
+Overprinting attributes
+----------------------
+
+Use :meth:`parq_blockmodel.blockmodel.ParquetBlockModel.overprint` to create a
+new model with selected existing attributes replaced by values from matching
+cells in another model:
+
+.. code-block:: python
+
+    updated = exported.overprint(
+        revised, Path("updated.pbm"), columns=["depletion", "status"]
+    )
+
+The equivalent class-style call is
+``ParquetBlockModel.overprint(exported, revised, Path("updated.pbm"), columns=["depletion", "status"])``.
+
+By default all persisted attributes shared by the models are overprinted.
+Requested attributes absent from the source remain unchanged; attributes absent
+from the receiving model are rejected. Unmatched receiving cells and all other
+columns remain unchanged, and source-only cells are not added. A null in a
+matched source cell replaces the old value with null.
+Replacement values must be representable in the receiving column's Arrow type;
+incompatible values cause the operation to fail.
+
+The inputs must satisfy the same grid, CRS, encoding and key compatibility
+requirements as spatial merge. The receiving model's schema and constraints are
+preserved and validated against the entire output, including non-nullability
+and uniqueness; a violation prevents the new file from being published.
+Neither input is modified. The destination must be a new ``.pbm`` path, and
+publication requires filesystem hard-link support. The operation loads the
+models into memory; it is not streaming.
 
 Decode from ``pandas.DataFrame`` only
 -------------------------------------

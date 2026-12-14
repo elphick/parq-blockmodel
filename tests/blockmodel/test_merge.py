@@ -258,13 +258,18 @@ def test_left_join_coerces_right_int32_from_left_embedded_schema(tmp_path, dtype
     assert [model.blockmodel_path.read_bytes() for model in (left, right)] == before
 
 
-def test_merge_preserves_receiving_class(tmp_path):
+@pytest.mark.parametrize("class_style", [False, True])
+def test_merge_preserves_receiving_class(tmp_path, class_style):
     class DerivedBlockModel(ParquetBlockModel):
         pass
 
-    left = make_model(tmp_path, "left")
+    base = make_model(tmp_path, "left")
+    left = DerivedBlockModel(base.blockmodel_path)
     right = make_model(tmp_path, "right")
-    out = DerivedBlockModel.merge(left, right, tmp_path / "out.pbm")
+    if class_style:
+        out = ParquetBlockModel.merge(left, right, tmp_path / "out.pbm")
+    else:
+        out = left.merge(other=right, output_path=tmp_path / "out.pbm")
     assert isinstance(out, DerivedBlockModel)
     assert_canonical(out)
 
@@ -596,3 +601,276 @@ def test_empty_models(tmp_path, empty_side, how):
         out = ParquetBlockModel.merge(left, right, tmp_path / "out.pbm", how=how)
         expected_rows = 0 if how == "left" and empty_side in {"left", "both"} else 27
         assert len(assert_canonical(out)) == expected_rows
+
+
+def test_overprint_sparse_null_and_missing_columns(tmp_path):
+    left = make_model(tmp_path, "left", shape=(4, 1, 1))
+    right = make_model(tmp_path, "right", shape=(4, 1, 1), corner=(11, 10, 10), rows=[0, 2, 3])
+    left_table = pq.read_table(left.blockmodel_path)
+    left_table = left_table.append_column("untouched", pa.array([10, 11, 12, 13]))
+    pq.write_table(left_table, left.blockmodel_path)
+    left = ParquetBlockModel(left.blockmodel_path)
+    right_table = pq.read_table(right.blockmodel_path)
+    index = right_table.schema.get_field_index("right")
+    right_table = right_table.set_column(index, "left", pa.array([100.0, None, 300.0]))
+    pq.write_table(right_table, right.blockmodel_path)
+    right = ParquetBlockModel(right.blockmodel_path)
+    before = [m.blockmodel_path.read_bytes() for m in (left, right)]
+
+    out = left.overprint(right, tmp_path / "out.pbm", columns=["left", "untouched"])
+    frame = assert_canonical(out)
+    assert frame["left"].iloc[:3].tolist() == [0.0, 100.0, 2.0]
+    assert pd.isna(frame["left"].iloc[3])
+    assert frame["untouched"].tolist() == [10, 11, 12, 13]
+    assert out.geometry.to_metadata_dict() == left.geometry.to_metadata_dict()
+    assert [m.blockmodel_path.read_bytes() for m in (left, right)] == before
+
+
+@pytest.mark.parametrize("nullable", [False, True])
+def test_overprint_preserves_schema_nullability(tmp_path, nullable):
+    schema = DataFrameSchema({"left": Column(float, nullable=nullable)})
+    left = make_model(tmp_path, "left", shape=(2, 1, 1), schema=schema)
+    right = make_model(tmp_path, "right", shape=(2, 1, 1))
+    table = pq.read_table(right.blockmodel_path)
+    table = table.set_column(table.schema.get_field_index("right"), "left", pa.array([None, 42.0]))
+    pq.write_table(table, right.blockmodel_path)
+    right = ParquetBlockModel(right.blockmodel_path)
+    before = [m.blockmodel_path.read_bytes() for m in (left, right)]
+    destination = tmp_path / "out.pbm"
+
+    if not nullable:
+        with pytest.raises(SchemaErrors):
+            left.overprint(right, destination)
+        assert not destination.exists()
+        assert not list(tmp_path.glob(".pbm-overprint-*"))
+    else:
+        out = left.overprint(right, destination)
+        assert out.schema.columns["left"].nullable
+        values = pq.read_table(destination)["left"].to_pylist()
+        assert values == [None, 42.0]
+        assert out.validate()
+    assert left.schema.columns["left"].nullable == nullable
+    assert [m.blockmodel_path.read_bytes() for m in (left, right)] == before
+
+
+@pytest.mark.parametrize(
+    "arrow_type,pandas_dtype,left_values,right_values",
+    [
+        (pa.int32(), pd.Int32Dtype(), [1, 2], [None, 7]),
+        (pa.uint64(), pd.UInt64Dtype(), [2**63 + 1, 2], [None, 2**63 + 3]),
+        (pa.bool_(), pd.BooleanDtype(), [True, False], [None, True]),
+    ],
+)
+def test_overprint_validates_nullable_extension_schema(
+    tmp_path, arrow_type, pandas_dtype, left_values, right_values
+):
+    schema = DataFrameSchema({"left": Column(pandas_dtype, nullable=True)})
+    left = make_model(tmp_path, "left", shape=(2, 1, 1))
+    right = make_model(tmp_path, "right", shape=(2, 1, 1))
+    for model, column, values in ((left, "left", left_values), (right, "right", right_values)):
+        table = pq.read_table(model.blockmodel_path)
+        table = table.set_column(
+            table.schema.get_field_index(column), "left", pa.array(values, type=arrow_type)
+        )
+        pq.write_table(table, model.blockmodel_path)
+    left = ParquetBlockModel(left.blockmodel_path, schema=schema)
+    right = ParquetBlockModel(right.blockmodel_path)
+
+    out = left.overprint(right, tmp_path / "out.pbm")
+    assert pq.read_table(out.blockmodel_path)["left"].to_pylist() == right_values
+    assert out.validate()
+    assert out.schema.columns["left"].nullable
+
+
+def test_overprint_rejects_null_with_non_nullable_extension_schema(tmp_path):
+    schema = DataFrameSchema({"left": Column(pd.Int32Dtype(), nullable=False)})
+    left = make_model(tmp_path, "left", shape=(2, 1, 1))
+    right = make_model(tmp_path, "right", shape=(2, 1, 1))
+    for model, column, values in ((left, "left", [1, 2]), (right, "right", [None, 3])):
+        table = pq.read_table(model.blockmodel_path)
+        table = table.set_column(
+            table.schema.get_field_index(column), "left", pa.array(values, type=pa.int32())
+        )
+        pq.write_table(table, model.blockmodel_path)
+    left = ParquetBlockModel(left.blockmodel_path, schema=schema)
+    right = ParquetBlockModel(right.blockmodel_path)
+    output = tmp_path / "out.pbm"
+    with pytest.raises(SchemaErrors):
+        left.overprint(right, output)
+    assert not output.exists()
+    assert not left.schema.columns["left"].nullable
+
+
+def test_overprint_validates_unique_constraint_across_batches(tmp_path, monkeypatch):
+    schema = DataFrameSchema({"left": Column(float, unique=True)})
+    left = make_model(tmp_path, "left", shape=(2, 1, 1), schema=schema)
+    right = make_model(tmp_path, "right", shape=(2, 1, 1))
+    table = pq.read_table(right.blockmodel_path)
+    table = table.set_column(table.schema.get_field_index("right"), "left", pa.array([3.0, 3.0]))
+    pq.write_table(table, right.blockmodel_path)
+    right = ParquetBlockModel(right.blockmodel_path)
+    before = [model.blockmodel_path.read_bytes() for model in (left, right)]
+    original_iter_batches = ParquetBlockModel._iter_batches
+
+    def single_row_batches(model, columns, batch_size=1_000_000):
+        return original_iter_batches(model, columns, batch_size=1)
+
+    monkeypatch.setattr(ParquetBlockModel, "_iter_batches", single_row_batches)
+    output = tmp_path / "out.pbm"
+    with pytest.raises(SchemaErrors):
+        left.overprint(right, output)
+    assert not output.exists()
+    assert [model.blockmodel_path.read_bytes() for model in (left, right)] == before
+
+
+@pytest.mark.parametrize("dtype,values", [
+    (pa.int32(), [None, 7]),
+    (pa.bool_(), [None, True]),
+    (pa.string(), [None, "new"]),
+])
+def test_overprint_preserves_arrow_types(tmp_path, dtype, values):
+    left = make_model(tmp_path, "left", shape=(2, 1, 1))
+    right = make_model(tmp_path, "right", shape=(2, 1, 1))
+    for model, column, data in (
+        (left, "left", [1, 0] if pa.types.is_integer(dtype) else
+         [False, True] if pa.types.is_boolean(dtype) else ["old", "old"]),
+        (right, "right", values),
+    ):
+        table = pq.read_table(model.blockmodel_path)
+        table = table.set_column(table.schema.get_field_index(column), "left", pa.array(data, type=dtype))
+        pq.write_table(table, model.blockmodel_path)
+    left, right = (ParquetBlockModel(model.blockmodel_path) for model in (left, right))
+    out = left.overprint(right, tmp_path / "out.pbm")
+    table = pq.read_table(out.blockmodel_path)
+    assert table.schema.field("left").type == dtype
+    assert table["left"].to_pylist() == values
+
+
+def test_overprint_rejects_schema_checks_atomically(tmp_path):
+    from pandera.pandas import Check
+
+    left = make_model(tmp_path, "left", schema=DataFrameSchema({"left": Column(float, Check.ge(0))}))
+    right = make_model(tmp_path, "right")
+    table = pq.read_table(right.blockmodel_path)
+    table = table.set_column(table.schema.get_field_index("right"), "left", pa.array([-1.0] * len(table)))
+    pq.write_table(table, right.blockmodel_path)
+    right = ParquetBlockModel(right.blockmodel_path)
+    with pytest.raises(SchemaErrors):
+        left.overprint(right, tmp_path / "out.pbm")
+    assert not (tmp_path / "out.pbm").exists()
+
+
+def test_overprint_guards_and_disjoint(tmp_path):
+    left = make_model(tmp_path, "left")
+    right = make_model(tmp_path, "right", corner=(13, 13, 13))
+    out = left.overprint(right, tmp_path / "out.pbm")
+    assert pq.read_table(out.blockmodel_path).equals(pq.read_table(left.blockmodel_path))
+    with pytest.raises(ValueError, match="persisted left attributes"):
+        left.overprint(right, tmp_path / "invalid.pbm", columns=["right"])
+    with pytest.raises(ValueError, match="persisted left attributes"):
+        left.overprint(right, tmp_path / "invalid.pbm", columns=["world_id"])
+    with pytest.raises(FileExistsError):
+        left.overprint(right, tmp_path / "out.pbm")
+    with pytest.raises(ValueError, match="differ"):
+        left.overprint(right, left.blockmodel_path)
+    right.geometry.local.block_size = (2, 2, 2)
+    with pytest.raises(ValueError, match="Block size mismatch"):
+        left.overprint(right, tmp_path / "invalid.pbm")
+
+
+def test_overprint_selects_only_requested_columns(tmp_path):
+    left = make_model(tmp_path, "left", shape=(2, 1, 1))
+    right = make_model(tmp_path, "right", shape=(2, 1, 1))
+    for model, column in ((left, "left"), (right, "right")):
+        table = pq.read_table(model.blockmodel_path)
+        if column == "right":
+            index = table.schema.get_field_index("right")
+            table = table.set_column(index, "left", table["right"])
+        table = table.append_column("second", pa.array([8.0, 9.0] if column == "right" else [3.0, 4.0]))
+        if column == "right":
+            table = table.append_column("source_only", pa.array([1, 2]))
+        pq.write_table(table, model.blockmodel_path)
+    left, right = (ParquetBlockModel(model.blockmodel_path) for model in (left, right))
+    out = left.overprint(right, tmp_path / "out.pbm", columns=["second"])
+    table = pq.read_table(out.blockmodel_path)
+    assert table["left"].to_pylist() == [0.0, 1.0]
+    assert table["second"].to_pylist() == [8.0, 9.0]
+    assert "source_only" not in table.column_names
+
+
+@pytest.mark.parametrize("empty_side", ["left", "right", "both"])
+def test_overprint_empty_models(tmp_path, empty_side):
+    left = make_model(tmp_path, "left", rows=[] if empty_side in {"left", "both"} else None)
+    right = make_model(tmp_path, "right", rows=[] if empty_side in {"right", "both"} else None)
+    table = pq.read_table(right.blockmodel_path)
+    index = table.schema.get_field_index("right")
+    table = table.set_column(index, "left", table["right"])
+    pq.write_table(table, right.blockmodel_path)
+    right = ParquetBlockModel(right.blockmodel_path)
+    out = left.overprint(right, tmp_path / "out.pbm")
+    assert pq.read_table(out.blockmodel_path).equals(pq.read_table(left.blockmodel_path))
+
+
+def test_overprint_rejects_world_id_collision(tmp_path):
+    left = make_model(tmp_path, "left", size=(0.01, 1, 1), shape=(1, 2, 2))
+    right = make_model(tmp_path, "right", corner=(10.01, 10, 10),
+                       size=(0.01, 1, 1), shape=(1, 2, 2))
+    with pytest.raises(ValueError, match="world_id collision"):
+        left.overprint(right, tmp_path / "out.pbm")
+    assert not (tmp_path / "out.pbm").exists()
+
+
+def test_overprint_categorical_replacements(tmp_path):
+    left = make_model(tmp_path, "left", shape=(3, 1, 1))
+    right = make_model(tmp_path, "right", shape=(2, 1, 1), corner=(11, 10, 10))
+    for model, name, values in ((left, "left", ["a", "a", "b"]), (right, "right", ["c", None])):
+        table = pq.read_table(model.blockmodel_path)
+        table = table.set_column(table.schema.get_field_index(name), "left",
+                                 pa.array(values).dictionary_encode())
+        pq.write_table(table, model.blockmodel_path)
+    left, right = (ParquetBlockModel(model.blockmodel_path) for model in (left, right))
+    out = left.overprint(right, tmp_path / "out.pbm")
+    assert pq.read_table(out.blockmodel_path)["left"].to_pylist() == ["a", "c", None]
+
+
+def test_overprint_source_without_world_id(tmp_path):
+    left = make_model(tmp_path, "left", shape=(2, 1, 1))
+    right = make_model(tmp_path, "right", shape=(2, 1, 1))
+    table = pq.read_table(right.blockmodel_path).drop(["world_id"])
+    table = table.set_column(table.schema.get_field_index("right"), "left", pa.array([4.0, 5.0]))
+    pq.write_table(table, right.blockmodel_path)
+    right = ParquetBlockModel(right.blockmodel_path)
+    before = right.blockmodel_path.read_bytes()
+    out = left.overprint(right, tmp_path / "out.pbm")
+    assert pq.read_table(out.blockmodel_path)["left"].to_pylist() == [4.0, 5.0]
+    assert right.blockmodel_path.read_bytes() == before
+
+
+def test_overprint_rejects_unrepresentable_values(tmp_path):
+    left = make_model(tmp_path, "left", shape=(2, 1, 1))
+    right = make_model(tmp_path, "right", shape=(2, 1, 1))
+    for model, column, values in ((left, "left", [1, 2]), (right, "right", [3, 999])):
+        table = pq.read_table(model.blockmodel_path)
+        dtype = pa.int8() if column == "left" else pa.int64()
+        table = table.set_column(table.schema.get_field_index(column), "left", pa.array(values, type=dtype))
+        pq.write_table(table, model.blockmodel_path)
+    left, right = (ParquetBlockModel(model.blockmodel_path) for model in (left, right))
+    with pytest.raises(ValueError, match="left column's type"):
+        left.overprint(right, tmp_path / "out.pbm")
+    assert not (tmp_path / "out.pbm").exists()
+
+
+def test_overprint_rejects_float_precision_loss(tmp_path):
+    left = make_model(tmp_path, "left", shape=(1, 1, 1))
+    right = make_model(tmp_path, "right", shape=(1, 1, 1))
+    for model, column, values, dtype in (
+        (left, "left", [1.0], pa.float32()),
+        (right, "right", [1.234567890123], pa.float64()),
+    ):
+        table = pq.read_table(model.blockmodel_path)
+        table = table.set_column(table.schema.get_field_index(column), "left", pa.array(values, type=dtype))
+        pq.write_table(table, model.blockmodel_path)
+    left, right = (ParquetBlockModel(model.blockmodel_path) for model in (left, right))
+    with pytest.raises(ValueError, match="losing precision"):
+        left.overprint(right, tmp_path / "out.pbm")
+    assert not (tmp_path / "out.pbm").exists()

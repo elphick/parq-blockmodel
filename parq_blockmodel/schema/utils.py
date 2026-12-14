@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 if typing.TYPE_CHECKING:
@@ -394,6 +395,28 @@ def validate_chunk(dataframe: pd.DataFrame, schema: "DataFrameSchema") -> pd.Dat
         merged_cols = [c for c in dataframe.columns if c in merged.columns]
         return merged[merged_cols]
     return schema.validate(dataframe, lazy=True)
+
+
+def table_to_schema_dataframe(table: pa.Table, schema: "DataFrameSchema") -> pd.DataFrame:
+    """Convert an Arrow table without losing nullable integer or boolean types."""
+    frame = table.to_pandas(ignore_metadata=True)
+    for name, spec in schema.columns.items():
+        dtype = getattr(getattr(spec, "dtype", None), "type", None)
+        if name not in table.column_names or not isinstance(
+            dtype, (pd.api.extensions.ExtensionDtype,)
+        ):
+            continue
+        arrow_type = table.schema.field(name).type
+        if pa.types.is_signed_integer(arrow_type):
+            pandas_dtype = pd.api.types.pandas_dtype(f"Int{arrow_type.bit_width}")
+        elif pa.types.is_unsigned_integer(arrow_type):
+            pandas_dtype = pd.api.types.pandas_dtype(f"UInt{arrow_type.bit_width}")
+        elif pa.types.is_boolean(arrow_type):
+            pandas_dtype = pd.BooleanDtype()
+        else:
+            continue
+        frame[name] = table[name].to_pandas(types_mapper=lambda _: pandas_dtype)
+    return frame
 
 
 def build_schema_metadata(
