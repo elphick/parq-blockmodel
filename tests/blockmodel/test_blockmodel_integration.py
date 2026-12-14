@@ -16,6 +16,8 @@ Targets uncovered branches in parq_blockmodel/blockmodel.py:
 """
 
 import warnings
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import numpy as np
 import pandas as pd
 import pytest
@@ -184,12 +186,148 @@ def test_from_dataframe_rejects_non_parquet_filename(tmp_path):
         ParquetBlockModel.from_dataframe(df, tmp_path / "bad.pbm")
 
 
-def test_from_dataframe_raises_if_pbm_exists_and_no_overwrite(tmp_path):
+@pytest.mark.parametrize("overwrite_kwargs", [{}, {"overwrite": False}])
+def test_from_dataframe_raises_if_pbm_exists_and_no_overwrite(tmp_path, overwrite_kwargs):
     df = _xyz_df()
     filename = tmp_path / "exists.parquet"
     ParquetBlockModel.from_dataframe(df, filename)
+    original = filename.with_suffix(".pbm").read_bytes()
     with pytest.raises(FileExistsError):
-        ParquetBlockModel.from_dataframe(df, filename, overwrite=False)
+        ParquetBlockModel.from_dataframe(df, filename, **overwrite_kwargs)
+    assert filename.with_suffix(".pbm").read_bytes() == original
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_from_dataframe_overwrite_existing_file(tmp_path, existing):
+    df = _xyz_df().assign(replacement_marker=42)
+    filename = tmp_path / "overwrite.parquet"
+    pbm_path = filename.with_suffix(".pbm")
+    if existing:
+        ParquetBlockModel.from_dataframe(df.assign(replacement_marker=-1), filename)
+
+    model = ParquetBlockModel.from_dataframe(df, filename, overwrite=True)
+    assert model.blockmodel_path == pbm_path
+    written = pq.read_table(pbm_path).to_pandas()
+    assert len(written) == len(df)
+    assert written["replacement_marker"].eq(42).all()
+
+
+@pytest.mark.parametrize("failure_stage", ["write", "validation"])
+@pytest.mark.parametrize("existing", [False, True])
+def test_from_dataframe_failed_overwrite_preserves_destination(tmp_path, monkeypatch, failure_stage, existing):
+    from parq_blockmodel.io import ingest_utils
+    from parq_blockmodel.io.ingest_writer import IngestWriter
+
+    df = _xyz_df()
+    filename = tmp_path / "failure.parquet"
+    pbm_path = filename.with_suffix(".pbm")
+    if existing:
+        ParquetBlockModel.from_dataframe(df, filename)
+        original = pbm_path.read_bytes()
+
+    def fail_write(writer, dataframe):
+        writer.output_path.write_bytes(b"partial output")
+        raise ValueError("write failed")
+
+    def fail_validation(*args, **kwargs):
+        raise ValueError("validation failed")
+
+    if failure_stage == "write":
+        monkeypatch.setattr(IngestWriter, "write_dataframe", fail_write)
+    else:
+        monkeypatch.setattr(ingest_utils, "validate_geometry", fail_validation)
+
+    with pytest.raises(ValueError, match=f"{failure_stage} failed"):
+        ParquetBlockModel.from_dataframe(df, filename, overwrite=True)
+    if existing:
+        assert pbm_path.read_bytes() == original
+    else:
+        assert not pbm_path.exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ([pbm_path.name] if existing else [])
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_from_dataframe_publication_error_preserves_destination(tmp_path, monkeypatch, overwrite):
+    import parq_blockmodel.blockmodel as blockmodel
+
+    df = _xyz_df()
+    filename = tmp_path / "publication.parquet"
+    pbm_path = filename.with_suffix(".pbm")
+    if overwrite:
+        ParquetBlockModel.from_dataframe(df, filename)
+        original = pbm_path.read_bytes()
+
+    def fail_publish(*args, **kwargs):
+        raise OSError("publication failed")
+
+    monkeypatch.setattr(blockmodel.os, "replace" if overwrite else "link", fail_publish)
+    with pytest.raises(OSError, match="publication failed"):
+        ParquetBlockModel.from_dataframe(df, filename, overwrite=overwrite)
+    if overwrite:
+        assert pbm_path.read_bytes() == original
+    else:
+        assert not pbm_path.exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ([pbm_path.name] if overwrite else [])
+
+
+def test_from_dataframe_duplicate_positions_preserve_existing_file(tmp_path):
+    df = _xyz_df()
+    filename = tmp_path / "duplicates.parquet"
+    original_model = ParquetBlockModel.from_dataframe(df, filename)
+    pbm_path = filename.with_suffix(".pbm")
+    original = pbm_path.read_bytes()
+    duplicates = pd.concat([df, df.iloc[:1]]).sort_index()
+
+    with pytest.raises(ValueError, match="unique block_id"):
+        ParquetBlockModel.from_dataframe(
+            duplicates, filename, geometry=original_model.geometry, overwrite=True
+        )
+    assert pbm_path.read_bytes() == original
+
+
+def test_from_dataframe_concurrent_no_overwrite_does_not_clobber(tmp_path, monkeypatch):
+    from parq_blockmodel.io import ingest_utils
+
+    filename = tmp_path / "concurrent.parquet"
+    pbm_path = filename.with_suffix(".pbm")
+    df = _xyz_df()
+    original_validate = ingest_utils.validate_geometry
+    barrier = Barrier(2, timeout=30)
+
+    def synchronized_validate(*args, **kwargs):
+        original_validate(*args, **kwargs)
+        barrier.wait()
+
+    monkeypatch.setattr(ingest_utils, "validate_geometry", synchronized_validate)
+
+    def create(marker):
+        return ParquetBlockModel.from_dataframe(df.assign(replacement_marker=marker), filename)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(create, marker) for marker in (1, 2)]
+        results = []
+        failures = []
+        for future in futures:
+            try:
+                results.append(future.result())
+            except FileExistsError as exc:
+                failures.append(exc)
+
+    assert len(results) == 1
+    assert len(failures) == 1
+    assert results[0].blockmodel_path == pbm_path
+    assert set(pq.read_table(pbm_path).column("replacement_marker").to_pylist()) in ({1}, {2})
+    assert [p.name for p in tmp_path.iterdir()] == [pbm_path.name]
+
+
+def test_from_dataframe_overwrite_preserves_file_on_invalid_geometry(tmp_path):
+    filename = tmp_path / "invalid_geometry.parquet"
+    pbm_path = filename.with_suffix(".pbm")
+    pbm_path.write_bytes(b"old contents")
+
+    with pytest.raises(TypeError, match="geometry"):
+        ParquetBlockModel.from_dataframe(_xyz_df(), filename, geometry="invalid", overwrite=True)
+    assert pbm_path.read_bytes() == b"old contents"
 
 
 def test_from_dataframe_warns_on_unsorted_index(tmp_path):
@@ -228,6 +366,22 @@ def test_from_csv_basic_roundtrip(tmp_path):
     assert isinstance(pbm, ParquetBlockModel)
     assert pbm.geometry.local.shape == (2, 2, 2)
     assert pbm.blockmodel_path == csv_path.with_suffix(".pbm")
+
+
+def test_from_csv_overwrite_existing_pbm(tmp_path):
+    df = _xyz_df().reset_index()
+    csv_path = tmp_path / "from_csv.csv"
+    df.to_csv(csv_path, index=False)
+    pbm_path = csv_path.with_suffix(".pbm")
+    pbm_path.write_bytes(b"old contents")
+
+    with pytest.raises(FileExistsError):
+        ParquetBlockModel.from_csv(csv_path)
+    assert pbm_path.read_bytes() == b"old contents"
+
+    pbm = ParquetBlockModel.from_csv(csv_path, overwrite=True)
+    assert pbm.blockmodel_path == pbm_path
+    assert len(pq.read_table(pbm_path)) == len(df)
 
 
 def test_from_csv_rejects_missing_xyz_columns(tmp_path):
@@ -476,4 +630,3 @@ def test_repr_contains_name_and_path(tmp_path):
     r = repr(pbm)
     assert "my_model" in r
     assert ".pbm" in r
-

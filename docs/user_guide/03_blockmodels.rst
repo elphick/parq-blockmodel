@@ -118,6 +118,13 @@ You can pass a schema when constructing a
 * ``ParquetBlockModel.from_geometry(..., schema=...)`` stores a schema on an
   empty skeleton model for later reuse.
 
+For DataFrame and CSV imports, the sibling ``.pbm`` file must not already
+exist unless ``overwrite=True`` is supplied. The replacement is written and
+validated before the destination is atomically replaced, so a write or
+validation failure leaves any existing file intact. Without overwrite,
+publication requires filesystem support for hard links and fails if another
+caller creates the destination first.
+
 The ``schema`` argument accepts either:
 
 * a Pandera ``DataFrameSchema`` object, or
