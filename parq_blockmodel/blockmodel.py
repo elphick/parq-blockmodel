@@ -747,7 +747,9 @@ class ParquetBlockModel:
 
         chunks_seen = 0
         for batch in self._iter_batches(self.columns):
-            df_batch = pa.Table.from_batches([batch]).to_pandas(ignore_metadata=True)
+            df_batch = schema_utils.table_to_schema_dataframe(
+                pa.Table.from_batches([batch]), active_schema
+            )
             self._validate_chunk(df_batch, active_schema)
             chunks_seen += 1
             if sample_chunks and chunks_seen >= sample_chunks:
@@ -1569,11 +1571,9 @@ class ParquetBlockModel:
             engine_initializer=engine_initializer,
         )
 
-    @classmethod
     def merge(
-        cls,
-        left: "ParquetBlockModel",
-        right: "ParquetBlockModel",
+        self,
+        other: "ParquetBlockModel",
         output_path: Path,
         how: typing.Literal["left", "outer"] = "left",
         schema: Optional[Union[Path, "DataFrameSchema"]] = None,
@@ -1583,14 +1583,14 @@ class ParquetBlockModel:
 
         Parameters
         ----------
-        left, right : ParquetBlockModel
-            Inputs with the same CRS, block size, axis orientation and world
-            lattice, compatible world_id encodings, and disjoint attribute names.
+        other : ParquetBlockModel
+            Model with the same CRS, block size, axis orientation and world
+            lattice, compatible world_id encoding, and disjoint attribute names.
         output_path : Path
             New ``.pbm`` destination. Existing files are never overwritten.
         how : {"left", "outer"}, default "left"
-            Keep left rows, or the union of occupied input cells. Outer geometry
-            bounds the resulting centroids; unoccupied cells are not added.
+            Keep this model's rows, or the union of occupied input cells. Outer
+            geometry bounds the resulting centroids; unoccupied cells are not added.
         schema : DataFrameSchema or Path, optional
             Explicit output schema, validated as supplied without relaxing its
             constraints. Otherwise input column schemas are copied and merged:
@@ -1618,7 +1618,41 @@ class ParquetBlockModel:
         """
         from parq_blockmodel.operations import merge_blockmodels
 
-        return merge_blockmodels(cls, left, right, output_path, how, schema, compression)
+        return merge_blockmodels(type(self), self, other, output_path, how, schema, compression)
+
+    def overprint(
+        self,
+        other: "ParquetBlockModel",
+        output_path: Path,
+        columns: Optional[list[str]] = None,
+        compression: typing.Any = "fast",
+    ) -> "ParquetBlockModel":
+        """Create a new model with selected attributes replaced at matching cells.
+
+        Parameters
+        ----------
+        other : ParquetBlockModel
+            Source of replacement values on a compatible grid and world_id encoding.
+        output_path : Path
+            New ``.pbm`` destination. Neither input nor an existing file is overwritten.
+        columns : list[str], optional
+            Persisted attributes of this model to update. Defaults to all attributes
+            shared by both models. Requested attributes absent from ``other`` are
+            unchanged; attributes not present in this model are rejected.
+        compression : str or int, default "fast"
+            Output compression policy.
+
+        Returns
+        -------
+        ParquetBlockModel
+            A new model with the left geometry, rows, other attributes and schema.
+            Matched null values are written as null; unmatched rows are unchanged.
+            Schema validation errors prevent publication. Both models and the output
+            are held in memory; this operation is not streaming.
+        """
+        from parq_blockmodel.operations import overprint_blockmodels
+
+        return overprint_blockmodels(self, other, output_path, columns, compression)
 
     def rename(self, new_pbm_filepath: Path, rename_to_new_pbm_stem: bool = True) -> "ParquetBlockModel":
         """Rename the underlying .pbm file and refresh path-bound caches.
