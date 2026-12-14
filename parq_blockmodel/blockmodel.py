@@ -29,6 +29,7 @@ the ijk‑first representation.
 """
 import logging
 import math
+import os
 import tempfile
 import typing
 import warnings
@@ -1186,8 +1187,9 @@ class ParquetBlockModel:
                 angles to define the ijk axis orientation.
             name (str, optional): Optional name for the resulting :class:`ParquetBlockModel`.
                 Defaults to ``filename.stem``.
-            overwrite (bool, default False): If True, allows overwriting an existing ``.pbm`` file at the
-                derived path.
+            overwrite (bool, default False): If True, atomically replace an existing ``.pbm``
+                after writing and validating the new file. Otherwise, an existing file raises
+                ``FileExistsError``.
             axis_azimuth (float, default 0.0): Optional rotation angle used when inferring geometry from
                 the xyz centroids. Defines the orientation of the
                 logical ijk axes relative to the world coordinate frame.
@@ -1237,18 +1239,28 @@ class ParquetBlockModel:
         # Convert MultiIndex to regular columns (preserves names)
         dataframe_work = dataframe.reset_index()
 
-        writer = IngestWriter(
-            input_path=None,  # No input file; we're writing from DataFrame
-            output_path=pbm_path,
-            geometry=geometry,
-            schema=loaded_schema,
-            engine_initializer=engine_initializer,
-            compression=compression,
-        )
-        writer.write_dataframe(dataframe_work)
+        with tempfile.TemporaryDirectory(prefix=".pbm-ingest-", dir=pbm_path.parent) as temp_dir:
+            staged_path = Path(temp_dir) / pbm_path.name
+            writer = IngestWriter(
+                input_path=None,  # No input file; we're writing from DataFrame
+                output_path=staged_path,
+                geometry=geometry,
+                schema=loaded_schema,
+                engine_initializer=engine_initializer,
+                compression=compression,
+            )
+            writer.write_dataframe(dataframe_work)
+            ingest_utils.validate_geometry(staged_path, geometry, chunk_size=chunk_size)
 
-        # Validate geometry
-        ingest_utils.validate_geometry(pbm_path, geometry, chunk_size=chunk_size)
+            if overwrite:
+                os.replace(staged_path, pbm_path)
+            else:
+                try:
+                    os.link(staged_path, pbm_path)
+                except FileExistsError as exc:
+                    raise FileExistsError(
+                        f"File {pbm_path} already exists. Use overwrite=True to allow mutation."
+                    ) from exc
 
         return cls(
             blockmodel_path=pbm_path,
@@ -1286,6 +1298,8 @@ class ParquetBlockModel:
             filename (Path, optional): Path to the *source* ``.parquet`` file
                 used to derive the sibling ``.pbm`` output path. Defaults to
                 ``csv_path`` with suffix changed to ``.parquet``.
+            overwrite (bool, default False): If True, atomically replaces an existing
+                output ``.pbm`` file after writing and validation.
             **read_csv_kwargs: Additional keyword arguments passed to
                 :func:`pandas.read_csv`.
         """
