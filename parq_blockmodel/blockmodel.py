@@ -33,6 +33,7 @@ import os
 import tempfile
 import typing
 import warnings
+from copy import deepcopy
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Union, Optional, Iterator
@@ -2446,6 +2447,119 @@ class ParquetBlockModel:
         self._refresh_path_bound_state()
         self.compression = archive_policy
         return self
+
+    def materialise(
+        self,
+        engine_initializer: Optional[typing.Callable] = None,
+        output_path: Optional[Path] = None,
+    ) -> "ParquetBlockModel":
+        """Persist calculated schema columns and return a self-contained PBM.
+
+        All physical Parquet columns are loaded before applying the schema, so
+        calculated columns are evaluated without the PBM's registered-function
+        availability filter. When ``output_path`` is omitted, the backing file
+        is atomically replaced in place. The returned model has no configured
+        engine; evaluated expression, lookup, and function metadata is removed
+        from its embedded schema.
+
+        Args:
+            engine_initializer: Optional df-eval engine initializer. Defaults
+                to the initializer configured on this model.
+            output_path: Optional destination ending in ``.pbm``. An existing
+                destination may be replaced atomically.
+
+        Returns:
+            A newly opened ``ParquetBlockModel`` backed by the materialized file.
+
+        Raises:
+            ValueError: If the destination does not have a ``.pbm`` suffix.
+            ImportError: If schema materialization dependencies are unavailable.
+        """
+        destination = Path(output_path) if output_path is not None else self.blockmodel_path
+        if destination.suffix != ".pbm":
+            raise ValueError("Materialized output path must have a '.pbm' extension.")
+
+        table = pq.read_table(self.blockmodel_path)
+        dataframe = table.to_pandas(ignore_metadata=True)
+        materialized_schema = deepcopy(self.schema)
+
+        if self.schema is not None:
+            try:
+                from df_eval import Engine
+                from df_eval.pandera import apply_pandera_schema
+            except ImportError as exc:  # pragma: no cover
+                raise ImportError(
+                    "Schema materialization requires 'df-eval'. Install it with: "
+                    "pip install 'parq-blockmodel[schema]'"
+                ) from exc
+
+            initializer = (
+                engine_initializer
+                if engine_initializer is not None
+                else self._engine_initializer
+            )
+            engine = initializer(Engine()) if initializer is not None else Engine()
+            dataframe = apply_pandera_schema(
+                dataframe,
+                self.schema,
+                engine=engine,
+                validate=False,
+                validate_post=False,
+                error_on_overwrite=False,
+            )
+
+            for column_name, column_schema in materialized_schema.columns.items():
+                if column_name not in dataframe.columns:
+                    column_schema.required = False
+                elif dataframe[column_name].isna().any():
+                    column_schema.nullable = True
+
+                metadata = getattr(column_schema, "metadata", None)
+                df_eval_metadata = metadata.get("df-eval") if isinstance(metadata, dict) else None
+                if isinstance(df_eval_metadata, dict):
+                    for operation_key in ("expr", "lookup", "function"):
+                        df_eval_metadata.pop(operation_key, None)
+                    if not df_eval_metadata:
+                        metadata.pop("df-eval", None)
+
+            schema_columns = [
+                column_name
+                for column_name in materialized_schema.columns
+                if column_name in dataframe.columns
+            ]
+            materialized_schema.validate(
+                dataframe.loc[:, schema_columns],
+                lazy=True,
+            )
+
+        output_table = pa.Table.from_pandas(dataframe, preserve_index=False)
+        base_metadata = dict(table.schema.metadata or {})
+        base_metadata.update(output_table.schema.metadata or {})
+        base_metadata.pop(schema_utils.PIPELINE_FUNCTIONS_METADATA_KEY, None)
+        compression_policy = schema_utils.resolve_active_compression_policy(self.compression)
+        metadata = self._build_schema_metadata(
+            geometry=self.geometry,
+            schema=materialized_schema,
+            base_metadata=base_metadata,
+            compression=compression_policy,
+        )
+        output_table = output_table.replace_schema_metadata(metadata)
+
+        with atomic_output_file(destination) as temporary_path:
+            pq.write_table(
+                output_table,
+                temporary_path,
+                **schema_utils.build_parquet_compression_kwargs(
+                    output_table.column_names, compression_policy
+                ),
+            )
+
+        return type(self)(
+            blockmodel_path=destination,
+            name=self.name,
+            geometry=self.geometry,
+            schema=materialized_schema,
+        )
 
     def triangulate(
         self,
