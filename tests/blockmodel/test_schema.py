@@ -1384,3 +1384,132 @@ def test_from_parquet_persists_schema_columns_in_schema_order(tmp_path):
     deposit_code_idx = persisted_columns.index("deposit_code")
     tonnes_idx = persisted_columns.index("tonnes")
     assert grade_idx < deposit_code_idx < tonnes_idx
+
+
+def test_materialise_persists_pipeline_columns_without_engine(tmp_path):
+    pytest.importorskip("df_eval", reason="df-eval not installed")
+    from df_eval import Engine
+
+    df = create_demo_blockmodel(shape=(2, 2, 2)).set_index(["x", "y", "z"])
+    df["density"] = np.arange(len(df), dtype=float) + 1
+    schema = DataFrameSchema(
+        columns={
+            "density": Column(float, required=True),
+            "pipeline_result": Column(
+                float,
+                required=False,
+                nullable=False,
+                checks=pandera.Check.isin([float(value) for value in range(1, 8)]),
+                metadata={
+                    "df-eval": {
+                        "function": {
+                            "name": "nullable_density",
+                            "inputs": ["density"],
+                            "outputs": ["pipeline_result"],
+                        }
+                    }
+                },
+            ),
+            "not_present": Column(float),
+        },
+        strict=False,
+    )
+
+    def setup_engine(engine: Engine):
+        engine.register_pipeline_function(
+            "nullable_density",
+            lambda data: data["density"].where(data["density"] < 8),
+        )
+        return engine
+
+    thin_schema = DataFrameSchema(
+        columns={
+            "density": Column(float, required=True),
+            "pipeline_result": schema.columns["pipeline_result"],
+        },
+        strict=False,
+    )
+    thin = ParquetBlockModel.from_dataframe(
+        df[["density"]],
+        filename=tmp_path / "thin_pipeline_model.parquet",
+        schema=thin_schema,
+        engine_initializer=setup_engine,
+    )
+    cold_open = ParquetBlockModel(thin.blockmodel_path, schema=schema)
+    assert "pipeline_result" not in cold_open.calculated_columns
+
+    materialized = cold_open.materialise(setup_engine)
+
+    assert materialized.blockmodel_path == thin.blockmodel_path
+    assert materialized._engine_initializer is None
+    assert "pipeline_result" in materialized.persisted_columns
+    assert "pipeline_result" not in materialized.calculated_columns
+    assert materialized.schema.columns["not_present"].required is False
+    assert materialized.schema.columns["pipeline_result"].nullable is True
+    assert materialized.schema.columns["pipeline_result"].checks
+    result = materialized.read(columns=["pipeline_result"], index=None)
+    assert result["pipeline_result"].isna().sum() == 1
+
+    metadata = pq.read_metadata(materialized.blockmodel_path).metadata
+    assert b"parq-blockmodel.pipeline_functions" not in metadata
+    embedded_schema = ParquetBlockModel._load_embedded_schema(materialized.blockmodel_path)
+    assert embedded_schema.columns["pipeline_result"].metadata is None
+
+
+def test_materialise_writes_to_output_path_without_replacing_source(tmp_path):
+    pytest.importorskip("df_eval", reason="df-eval not installed")
+    df = create_demo_blockmodel(shape=(2, 2, 2)).set_index(["x", "y", "z"])
+    df["density"] = 2.5
+    schema = DataFrameSchema(
+        columns={
+            "density": Column(float),
+            "tonnes": Column(
+                float,
+                required=False,
+                metadata={"df-eval": {"expr": "density * 2"}},
+            ),
+        },
+        strict=False,
+    )
+    thin = ParquetBlockModel.from_dataframe(
+        df[["density"]],
+        filename=tmp_path / "thin_output_path.parquet",
+        schema=schema,
+    )
+    original_columns = list(thin.persisted_columns)
+    output_path = tmp_path / "fat_output_path.pbm"
+
+    materialized = thin.materialise(output_path=output_path)
+
+    assert materialized.blockmodel_path == output_path
+    assert "tonnes" in materialized.persisted_columns
+    assert list(ParquetBlockModel(thin.blockmodel_path).persisted_columns) == original_columns
+
+
+def test_materialise_rejects_invalid_calculated_values_before_replacing_source(tmp_path):
+    pytest.importorskip("df_eval", reason="df-eval not installed")
+    df = create_demo_blockmodel(shape=(2, 2, 2)).set_index(["x", "y", "z"])
+    df["density"] = 2.5
+    schema = DataFrameSchema(
+        columns={
+            "density": Column(float),
+            "tonnes": Column(
+                float,
+                required=False,
+                checks=pandera.Check.isin([0.0, 1.0]),
+                metadata={"df-eval": {"expr": "density * 2"}},
+            ),
+        },
+        strict=False,
+    )
+    thin = ParquetBlockModel.from_dataframe(
+        df[["density"]],
+        filename=tmp_path / "invalid_materialise.parquet",
+        schema=schema,
+    )
+    original_columns = list(thin.persisted_columns)
+
+    with pytest.raises(pandera.errors.SchemaErrors):
+        thin.materialise()
+
+    assert list(ParquetBlockModel(thin.blockmodel_path).persisted_columns) == original_columns
