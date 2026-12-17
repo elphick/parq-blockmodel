@@ -2533,6 +2533,53 @@ class ParquetBlockModel:
                 else self._engine_initializer
             )
             engine = initializer(Engine()) if initializer is not None else Engine()
+
+            embedded_pipeline_names = set(
+                schema_utils.load_embedded_pipeline_functions(
+                    pq.read_metadata(self.blockmodel_path)
+                )
+            )
+            if embedded_pipeline_names:
+                schema_operations = self._df_eval_operations_from_schema(self.schema)
+                pipeline_operations = {}
+                for column_name, operation in schema_operations.items():
+                    if operation.get("kind") != "function":
+                        continue
+                    function_spec = operation.get("function") or {}
+                    function_name = function_spec.get("name")
+                    if (
+                        function_name in embedded_pipeline_names
+                        and function_name in engine.pipeline_functions
+                    ):
+                        pipeline_operations[column_name] = operation
+
+                produced_columns = set(dataframe.columns)
+                pending = dict(pipeline_operations)
+                while pending:
+                    progressed = False
+                    for column_name, operation in list(pending.items()):
+                        function_spec = operation.get("function") or {}
+                        inputs = function_spec.get("inputs") or []
+                        if not all(input_name in produced_columns for input_name in inputs):
+                            continue
+
+                        dataframe = engine.apply_operations(
+                            dataframe,
+                            {column_name: operation},
+                        )
+                        outputs = function_spec.get("outputs")
+                        if outputs:
+                            produced_columns.update(outputs)
+                        elif column_name not in dataframe.columns:
+                            continue
+                        else:
+                            produced_columns.add(column_name)
+                        pending.pop(column_name)
+                        progressed = True
+
+                    if not progressed:
+                        break
+
             dataframe = apply_pandera_schema(
                 dataframe,
                 self.schema,

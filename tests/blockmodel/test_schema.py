@@ -1386,6 +1386,76 @@ def test_from_parquet_persists_schema_columns_in_schema_order(tmp_path):
     assert grade_idx < deposit_code_idx < tonnes_idx
 
 
+def test_materialise_computes_pipeline_output_before_dependent_lookup(tmp_path):
+    pytest.importorskip("df_eval", reason="df-eval not installed")
+    from df_eval import Engine, DictResolver
+
+    df = create_demo_blockmodel(shape=(2, 2, 2)).set_index(["x", "y", "z"])
+    df["density"] = np.arange(len(df), dtype=float) + 1
+    schema = DataFrameSchema(
+        columns={
+            "density": Column(float, required=True),
+            "category": Column(
+                str,
+                required=False,
+                metadata={
+                    "df-eval": {
+                        "function": {
+                            "name": "categorise",
+                            "inputs": ["density"],
+                            "outputs": ["category"],
+                        }
+                    }
+                },
+            ),
+            "category_num": Column(
+                int,
+                required=False,
+                metadata={
+                    "df-eval": {
+                        "lookup": {
+                            "resolver": "category_lookup",
+                            "key": "category",
+                            "on_missing": "default",
+                        }
+                    }
+                },
+            ),
+        },
+        strict=False,
+    )
+
+    def setup_engine(engine: Engine):
+        engine.register_pipeline_function(
+            "categorise",
+            lambda data: pd.Series(
+                np.where(data["density"] > 4, "high", "low"),
+                index=data.index,
+            ),
+        )
+        engine.register_resolver(
+            "category_lookup",
+            DictResolver({"low": 1, "high": 2}),
+        )
+        return engine
+
+    created = ParquetBlockModel.from_dataframe(
+        df,
+        filename=tmp_path / "pipeline_lookup.parquet",
+        schema=schema,
+        engine_initializer=setup_engine,
+    )
+    assert "category" not in created.persisted_columns
+
+    materialized = created.materialise(setup_engine)
+
+    assert "category" in materialized.persisted_columns
+    assert "category_num" in materialized.persisted_columns
+    result = materialized.read(columns=["category", "category_num"], index=None)
+    assert set(result["category"]) == {"low", "high"}
+    assert set(result["category_num"]) == {1, 2}
+
+
 def test_materialise_persists_pipeline_columns_without_engine(tmp_path):
     pytest.importorskip("df_eval", reason="df-eval not installed")
     from df_eval import Engine
