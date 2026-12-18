@@ -103,5 +103,5 @@ def to_categorical_geodataframe(
         records,
         columns=[column, "geometry"],
         geometry="geometry",
-        crs=blockmodel.geometry.srs,
+        crs=blockmodel.geometry.crs_string,
     )

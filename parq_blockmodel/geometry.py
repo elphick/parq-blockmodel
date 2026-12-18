@@ -1,8 +1,9 @@
 from __future__ import annotations
+import json
+import warnings
 from dataclasses import dataclass
 from typing import Optional, Mapping, Any
 
-import json
 import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
@@ -123,7 +124,7 @@ class WorldFrame:
         axis_u (Vector): Unit vector for U-axis in world coordinates.
         axis_v (Vector): Unit vector for V-axis in world coordinates.
         axis_w (Vector): Unit vector for W-axis in world coordinates.
-        srs (str, optional): Spatial reference system (CRS) identifier.
+        crs (CRSDef, optional): Structured spatial reference system.
     """
 
     origin: Point = (0.0, 0.0, 0.0)
@@ -167,15 +168,35 @@ class WorldFrame:
                     self.crs = None
 
     @property
+    def crs_string(self) -> Optional[str]:
+        """Return the CRS in string form for APIs that require one."""
+        if self.crs is not None:
+            return self.crs.to_string()
+        return self._legacy_srs
+
+    @property
+    def crs_key(self) -> Optional[tuple[str, Any]]:
+        """Return a stable CRS key, including unstructured legacy SRS values."""
+        if self.crs is not None:
+            return (self.crs.authority, self.crs.code)
+        if self._legacy_srs is not None:
+            return ("LEGACY", self._legacy_srs)
+        return None
+
+    @property
     def srs(self) -> Optional[str]:
-        """Backward-compatible string SRS accessor.
+        """Deprecated string SRS accessor; use :attr:`crs` or :attr:`crs_string`.
 
         Returns the legacy "AUTH:code" string when a CRS is present or when a
         legacy string was provided; otherwise None.
         """
-        if self.crs is not None:
-            return self.crs.to_string()
-        return self._legacy_srs
+        warnings.warn(
+            "WorldFrame.srs is deprecated; use WorldFrame.crs for structured "
+            "metadata or WorldFrame.crs_string for a string.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.crs_string
 
     @property
     def rotation_matrix(self) -> np.ndarray:
@@ -607,11 +628,11 @@ class RegularGeometry:
         # Prefer structured CRS metadata, but keep srs string for backward-compatibility
         if self.world.crs is not None:
             metadata["crs"] = self.world.crs.to_metadata()
-            metadata["srs"] = self.world.srs
+            metadata["srs"] = self.world.crs_string
         else:
             # Preserve legacy srs string if present
-            if self.world.srs is not None:
-                metadata["srs"] = self.world.srs
+            if self.world.crs_string is not None:
+                metadata["srs"] = self.world.crs_string
         if self.world_id_encoding is not None:
             metadata["world_id_encoding"] = self.world_id_encoding
         return metadata
@@ -619,6 +640,13 @@ class RegularGeometry:
     @classmethod
     def from_metadata(cls, meta: dict) -> "RegularGeometry":
         """Reconstruct geometry from stored metadata."""
+        if "crs" not in meta and "srs" in meta:
+            warnings.warn(
+                "Geometry metadata using only the 'srs' field is deprecated; "
+                "rewrite it with the structured 'crs' field.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         return cls(
             local=LocalGeometry(
                 corner=tuple(meta["corner"]),
@@ -793,9 +821,30 @@ class RegularGeometry:
         return self.world.axis_w
 
     @property
+    def crs(self) -> Optional[CRSDef]:
+        """Return the structured CRS definition, if present."""
+        return self.world.crs
+
+    @property
+    def crs_string(self) -> Optional[str]:
+        """Return the CRS in string form for APIs that require one."""
+        return self.world.crs_string
+
+    @property
+    def crs_key(self) -> Optional[tuple[str, Any]]:
+        """Return a stable CRS identity including legacy SRS values."""
+        return self.world.crs_key
+
+    @property
     def srs(self) -> Optional[str]:
-        """Backward-compatible access to spatial reference system."""
-        return self.world.srs
+        """Deprecated string SRS accessor; use :attr:`crs` or :attr:`crs_string`."""
+        warnings.warn(
+            "RegularGeometry.srs is deprecated; use RegularGeometry.crs for "
+            "structured metadata or RegularGeometry.crs_string for a string.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.crs_string
 
     @property
     def extents(self) -> Extents:

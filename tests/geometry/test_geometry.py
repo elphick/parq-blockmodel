@@ -59,7 +59,7 @@ def test_regular_geometry_composition_init():
     assert geom.local.corner == (1.0, 2.0, 3.0)
     assert geom.local.block_size == (1.0, 1.0, 1.0)
     assert geom.local.shape == (2, 2, 2)
-    assert geom.world.srs == "EPSG:4326"
+    assert geom.world.crs_string == "EPSG:4326"
 
 
 def test_regular_geometry_exposes_flat_legacy_properties():
@@ -74,7 +74,7 @@ def test_centroid_properties():
     np.testing.assert_allclose(geom.centroid_x, [0.5, 0.5, 0.5, 0.5, 1.5, 1.5, 1.5, 1.5])
     np.testing.assert_allclose(geom.centroid_y, [0.5, 0.5, 1.5, 1.5, 0.5, 0.5, 1.5, 1.5])
     np.testing.assert_allclose(geom.centroid_z, [0.5, 1.5, 0.5, 1.5, 0.5, 1.5, 0.5, 1.5])
-    assert geom.world.srs == "my_srs"
+    assert geom.world.crs_string == "my_srs"
 
 
 def test_ijk_row_index_roundtrip():
@@ -244,7 +244,7 @@ def test_metadata_roundtrip():
     assert geom2.world.axis_v == geom.world.axis_v
     assert geom2.world.axis_w == geom.world.axis_w
     assert geom2.world.origin == geom.world.origin
-    assert geom2.world.srs == geom.world.srs
+    assert geom2.world.crs_string == geom.world.crs_string
 
 
 def test_old_style_corner_not_double_translated():
@@ -491,4 +491,3 @@ def test_extents_with_world_origin():
     # Bounds should be offset by world origin
     np.testing.assert_allclose(min_xyz, (100.0, 200.0, 300.0))
     np.testing.assert_allclose(max_xyz, (102.0, 202.0, 302.0))
-

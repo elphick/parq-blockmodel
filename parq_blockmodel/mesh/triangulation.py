@@ -290,8 +290,8 @@ class BlockMeshGenerator:
             "surface_only": surface_only,
             "sparse": sparse,
         }
-        if self.geometry.world.srs:
-            metadata["srs"] = self.geometry.world.srs
+        if self.geometry.crs_string:
+            metadata["srs"] = self.geometry.crs_string
         
         mesh = TriangleMesh(
             vertices=vertices,
@@ -534,4 +534,3 @@ class BlockMeshGenerator:
             face_attrs[attr_name] = np.array(face_values, dtype=float)
         
         return vertex_attrs, face_attrs
-

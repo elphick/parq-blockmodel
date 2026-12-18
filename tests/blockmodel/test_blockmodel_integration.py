@@ -25,6 +25,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from parq_blockmodel import ParquetBlockModel
+from parq_blockmodel.crs import CRSDef
 from parq_blockmodel.geometry import RegularGeometry, LocalGeometry, WorldFrame
 from parq_blockmodel.utils import create_demo_blockmodel
 
@@ -429,6 +430,42 @@ def test_from_parquet_overwrite_existing_pbm(tmp_path):
     pbm2 = ParquetBlockModel.from_parquet(pbm_path, overwrite=True)
     pd.testing.assert_frame_equal(pbm1.read(index=None), pbm2.read(index=None))
     assert pbm_path.rename(tmp_path / "moved.pbm").exists()
+
+
+def test_from_parquet_uses_explicit_geometry_without_inference(tmp_path, monkeypatch):
+    source = tmp_path / "source.parquet"
+    _xyz_source().to_parquet(source, index=False)
+    geometry = RegularGeometry.from_parquet(source)
+    crs = CRSDef(
+        "EPSG",
+        28350,
+        name="GDA94 / MGA zone 50",
+        wkt="PROJCRS[example]",
+    )
+    geometry.world.crs = crs
+
+    def unexpected_inference(*args, **kwargs):
+        pytest.fail("Explicit geometry should bypass parquet geometry inference")
+
+    monkeypatch.setattr(RegularGeometry, "from_parquet", unexpected_inference)
+
+    pbm = ParquetBlockModel.from_parquet(source, geometry=geometry)
+
+    assert pbm.geometry is geometry
+    assert pbm.geometry.world.crs == crs
+    stored_geometry = RegularGeometry.from_parquet_metadata(pq.read_metadata(pbm.blockmodel_path))
+    assert stored_geometry.world.crs == crs
+    assert stored_geometry.world.crs.name == crs.name
+    assert stored_geometry.world.crs.wkt == crs.wkt
+
+
+def test_from_parquet_preserves_positional_columns_argument(tmp_path):
+    source = tmp_path / "source.parquet"
+    _xyz_source().to_parquet(source, index=False)
+
+    pbm = ParquetBlockModel.from_parquet(source, ["depth"])
+
+    assert pbm.attributes == ["depth"]
 
 
 @pytest.mark.parametrize("indexed", [False, True])

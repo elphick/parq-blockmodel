@@ -134,5 +134,5 @@ def to_footprint_geodataframe(
         records,
         columns=[*dense_attributes.keys(), "geometry"],
         geometry="geometry",
-        crs=blockmodel.geometry.srs,
+        crs=blockmodel.geometry.crs_string,
     )

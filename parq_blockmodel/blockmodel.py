@@ -408,11 +408,10 @@ class ParquetBlockModel:
 
     @property
     def crs_key(self):
-        """Return a tuple (authority, code) identifying the CRS, or None."""
-        crs = self.crs
-        if crs is None:
+        """Return the structured CRS identity, or a legacy SRS identity."""
+        if self.geometry is None:
             return None
-        return (crs.authority, crs.code)
+        return self.geometry.crs_key
 
     @property
     def pyproj_crs(self):
@@ -1069,6 +1068,7 @@ class ParquetBlockModel:
         schema: Optional[Union[Path, "DataFrameSchema"]] = None,
         engine_initializer: Optional[typing.Callable] = None,
         compression: typing.Any = "fast",
+        geometry: Optional[RegularGeometry] = None,
     ) -> "ParquetBlockModel":
         """Create a :class:`ParquetBlockModel` from a source Parquet file.
 
@@ -1106,6 +1106,9 @@ class ParquetBlockModel:
                 :class:`~pandera.DataFrameSchema` object or a :class:`~pathlib.Path` to
                 a YAML schema file.  When provided the schema is also stored on the
                 resulting instance (``self.schema``).
+            geometry (RegularGeometry, optional): Geometry of the logical ijk grid.
+                If omitted, it is reconstructed from embedded metadata or inferred
+                from the source Parquet file.
 
         Returns:
             ParquetBlockModel: A block model backed by a newly written ``.pbm`` file
@@ -1120,11 +1123,16 @@ class ParquetBlockModel:
         elif parquet_path.suffix.lower() == ".parquet":
             cls._reject_ambiguous_parquet_positions(parquet_path)
 
-        geometry = RegularGeometry.from_parquet(filepath=parquet_path,
-                                                axis_azimuth=axis_azimuth,
-                                                axis_dip=axis_dip,
-                                                axis_plunge=axis_plunge,
-                                                chunk_size=chunk_size)
+        if geometry is None:
+            geometry = RegularGeometry.from_parquet(
+                filepath=parquet_path,
+                axis_azimuth=axis_azimuth,
+                axis_dip=axis_dip,
+                axis_plunge=axis_plunge,
+                chunk_size=chunk_size,
+            )
+        if not isinstance(geometry, RegularGeometry):
+            raise TypeError("geometry must be a RegularGeometry instance.")
 
         ingest_utils.validate_geometry(parquet_path, geometry=geometry, chunk_size=chunk_size)
 

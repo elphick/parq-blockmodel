@@ -1,4 +1,5 @@
-import json
+import pytest
+
 from parq_blockmodel.crs import CRSDef
 from parq_blockmodel.geometry import RegularGeometry
 
@@ -34,7 +35,7 @@ def test_geometry_metadata_compatibility_with_srs_string():
     assert "srs" in m
     # Simulate storing and loading via parquet metadata roundtrip
     loaded = RegularGeometry.from_metadata(m)
-    assert loaded.srs == geom.srs
+    assert loaded.crs_string == geom.crs_string
     assert loaded.world.crs == geom.world.crs
 
 
@@ -45,3 +46,23 @@ def test_geometry_serializes_structured_crs():
     # roundtrip
     geom2 = RegularGeometry.from_metadata(m)
     assert geom2.world.crs == geom.world.crs
+
+
+def test_srs_accessors_are_deprecated():
+    geom = RegularGeometry.create(crs=CRSDef("EPSG", 28350))
+
+    with pytest.warns(DeprecationWarning, match=r"RegularGeometry\.srs"):
+        assert geom.srs == "EPSG:28350"
+    with pytest.warns(DeprecationWarning, match=r"WorldFrame\.srs"):
+        assert geom.world.srs == "EPSG:28350"
+
+
+def test_legacy_srs_only_metadata_warns():
+    geom = RegularGeometry.create(crs="EPSG:28350")
+    metadata = geom.to_metadata_dict()
+    del metadata["crs"]
+
+    with pytest.warns(DeprecationWarning, match="structured 'crs' field"):
+        loaded = RegularGeometry.from_metadata(metadata)
+
+    assert loaded.crs == CRSDef("EPSG", 28350)
