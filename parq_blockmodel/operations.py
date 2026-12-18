@@ -40,7 +40,7 @@ def _validate_destination(left: ParquetBlockModel, right: ParquetBlockModel, out
 
 
 def _validate_grid_compatibility(left: ParquetBlockModel, right: ParquetBlockModel) -> _Encoding:
-    if left.crs_key != right.crs_key or left.geometry.world.srs != right.geometry.world.srs:
+    if left.crs_key != right.crs_key:
         raise ValueError("Cannot merge block models with different CRS.")
     lg, rg = left.geometry, right.geometry
     tolerance = 1e-6

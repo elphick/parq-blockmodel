@@ -30,7 +30,7 @@ def test_roundtrip_via_attrs():
     assert geom2.world.axis_v == geom.world.axis_v
     assert geom2.world.axis_w == geom.world.axis_w
     assert geom2.world.origin == geom.world.origin
-    assert geom2.world.srs == geom.world.srs
+    assert geom2.world.crs_string == geom.world.crs_string
 
 
 def test_roundtrip_via_parquet_metadata(tmp_path):
@@ -55,7 +55,7 @@ def test_roundtrip_via_parquet_metadata(tmp_path):
     assert geom2.world.axis_v == geom.world.axis_v
     assert geom2.world.axis_w == geom.world.axis_w
     assert geom2.world.origin == geom.world.origin
-    assert geom2.world.srs == geom.world.srs
+    assert geom2.world.crs_string == geom.world.crs_string
 
 
 def test_from_parquet_metadata_missing_key_raises(tmp_path):
